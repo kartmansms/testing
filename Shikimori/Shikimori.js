@@ -1,5 +1,5 @@
 /**
- * Shikimori Plugin for Lampa v3.2.12
+ * Shikimori Plugin for Lampa v3.2.13
  *
  * Интеграция базы данных аниме Shikimori для медиа-центра Lampa.
  * Каталог, поиск, фильтры, сезоны, списки пользователя, карточки полной страницы.
@@ -12,6 +12,14 @@
  * - Внедрение оценки Shikimori и кнопки списка на полную страницу
  * - Навигация ТВ-пулем с восстановлением фокуса
  * - Настройки: язык, размер карточек, домен Shikimori
+ *
+ * Изменения 3.2.13:
+ * - Постеры в каталоге грузятся порциями по таймеру, а не через
+ *   IntersectionObserver: на Tizen 4.0 observer не сообщает о пересечении
+ *   внутри прокрутки Lampa, из-за чего все карточки висели на «Загрузка...»
+ *   до перезахода в каталог. Теперь первые 12 карточек грузятся сразу,
+ *   остальные — пачками по 4 каждые 60 мс
+ * - При восстановлении каталога из кеша постеры ставятся сразу, без пачек
  *
  * Изменения 3.2.12:
  * - Исправлены границы сезонов в меню «Сезоны»: сезон Shikimori — это квартал
@@ -143,7 +151,6 @@
     var posterRequests = {};
     var posterCacheMemory = null;
     var posterCacheTimer = null;
-    var posterObserver = null;
     var refreshQueue = null;
     var qrModalClose = null;
     var fullResolveCache = {};
@@ -2440,40 +2447,36 @@
     // ─── Card & Catalog ────────────────────────────────────────────────
 
     /**
-     * Ленивая загрузка постеров в каталоге.
+     * Ленивая подгрузка постеров по мере появления карточек на экране.
      *
-     * Атрибута `loading="lazy"` в Chromium 56 (Tizen 4.0) нет, а страница из 28
-     * карточек стартует столько же загрузок картинок сразу — на слабом ТВ это
-     * заметный фриз при входе в каталог. Поэтому `src` подставляется из `data-src`
-     * только когда карточка подходит к экрану (IntersectionObserver есть с Chromium 51).
+     * ВАЖНО: IntersectionObserver на Tizen 4.0 не сообщает о пересечении для
+     * картинок внутри прокрутки Lampa (`.scroll` с overflow:hidden и
+     * transform-сдвигом содержимого). Из-за этого `src` так и не подставлялся,
+     * и все карточки висели на заглушке «Загрузка...» до пересоздания каталога.
+     * Поэтому загрузка идёт порциями по таймеру: первые карточки сразу,
+     * остальные — короткими пачками, чтобы не запускать 28 загрузок разом
+     * на слабом процессоре, но и не зависеть от поведения обозревателя.
      *
-     * @param {jQuery} container - Контейнер с карточками
+     * @param {Function} assign - Функция, которая ставит src следующей карточке
+     * @param {number} total - Сколько карточек нужно загрузить
+     * @param {number} first - Сколько загрузить сразу (первый экран)
      */
-    function lazyImages(container) {
-        if (!window.IntersectionObserver) return;
+    function loadPostersInBatches(assign, total, first) {
+        var index = 0;
+        var step = 4;
+        var delay = 60;
 
-        if (!posterObserver) {
-            posterObserver = new window.IntersectionObserver(function (entries) {
-                for (var i = 0; i < entries.length; i++) {
-                    var entry = entries[i];
+        for (; index < total && index < first; index++) assign(index);
 
-                    if (!entry.isIntersecting) continue;
+        if (index >= total) return;
 
-                    var img = entry.target;
-                    var src = img.getAttribute('data-src');
+        (function nextBatch() {
+            setTimeout(function () {
+                for (var i = 0; i < step && index < total; i++, index++) assign(index);
 
-                    if (src) img.setAttribute('src', src);
-
-                    img.removeAttribute('data-src');
-
-                    posterObserver.unobserve(img);
-                }
-            }, { rootMargin: '300px 0px' });
-        }
-
-        container.find('img[data-src]').each(function () {
-            posterObserver.observe(this);
-        });
+                if (index < total) nextBatch();
+            }, delay);
+        })();
     }
 
     // ─── Catalog Cache ─────────────────────────────────────────────────
@@ -2516,9 +2519,8 @@
      * Конструктор карточки для одного аниме в каталоге.
      * Обрабатывает отображение постера, бейдж оценки, название и метаданные.
      * @param {Object} data - Маппинг данных аниме
-     * @param {boolean} [lazy] - false = ставить src сразу (восстановление из кеша)
      */
-    function Card(data, lazy) {
+    function Card(data) {
         var settings = readSettings();
         var year = data && data.airedOn ? data.airedOn.year : '';
         var season = seasonName(data.season);
@@ -2554,12 +2556,12 @@
 
         this.render = function () {
             /**
-             * С ленивой загрузкой в src стоит заглушка, а настоящий URL — в data-src
-             * (его подставит lazyImages). Без IntersectionObserver или при
-             * восстановлении из кеша грузим сразу — картинки уже в кеше браузера.
+             * Заглушка в src и настоящий URL в data-src: каталог подставляет
+             * src порциями (first screen сразу, остальное короткими пачками).
+             * Так загрузка не зависит от IntersectionObserver, который на Tizen
+             * не срабатывает внутри прокрутки Lampa.
              */
-            var useLazy = lazy !== false && posterList.length && window.IntersectionObserver;
-            var imageAttrs = useLazy
+            var imageAttrs = posterList.length
                 ? ' src="' + loadingSVG + '" data-src="' + esc(posterList[0]) + '"'
                 : ' src="' + imgSrc + '"';
 
@@ -2715,11 +2717,6 @@
         this.pause = function () {};
 
         this.destroy = function () {
-            if (posterObserver) {
-                posterObserver.disconnect();
-                posterObserver = null;
-            }
-
             saveCatalogCache();
             flushPosterCache();
 
@@ -3617,7 +3614,7 @@
 
                 items = append ? items.concat(data) : data;
 
-                renderCards(data, true, true);
+                renderCards(data, true, false);
                 saveCatalogCache();
             }, function () {
                 autoLoading = false;
@@ -3637,7 +3634,7 @@
             ended = !!restored.ended;
             lastCardId = restored.focusId || null;
 
-            renderCards(items, false, false);
+            renderCards(items, false, true);
         }
 
         /** Сохранить загруженные страницы, чтобы вернуться к ним без запросов. */
@@ -3656,22 +3653,52 @@
         }
 
         /**
+         * Подставить src картинкам каталога: первые — сразу, остальные пачками.
+         * @param {boolean} immediate - Грузить всё немедленно (восстановление из кеша)
+         */
+        function loadPosters(immediate) {
+            var images = body.find('img[data-src]');
+
+            if (!images.length) return;
+
+            var assign = function (i) {
+                var img = images[i];
+
+                if (!img) return;
+
+                var src = img.getAttribute('data-src');
+
+                if (src) img.setAttribute('src', src);
+
+                img.removeAttribute('data-src');
+            };
+
+            if (immediate) {
+                for (var j = 0; j < images.length; j++) assign(j);
+
+                return;
+            }
+
+            loadPostersInBatches(assign, images.length, 12);
+        }
+
+        /**
          * Нарисовать карточки.
          * @param {Array} list - Элементы для отрисовки
-         * @param {boolean} lazy - Откладывать загрузку постеров до прокрутки
          * @param {boolean} focus - Переставлять фокус после вставки
+         * @param {boolean} immediate - Грузить постеры сразу, без пачек
          */
-        function renderCards(list, lazy, focus) {
+        function renderCards(list, focus, immediate) {
             /** Карточки собираются во фрагменте: одна вставка в DOM вместо 28. */
             var fragment = document.createDocumentFragment();
 
-            for (var i = 0; i < list.length; i++) appendCard(list[i], fragment, lazy);
+            for (var i = 0; i < list.length; i++) appendCard(list[i], fragment);
 
             if (!ended) addMoreButton(fragment);
 
             body[0].appendChild(fragment);
 
-            if (lazy) lazyImages(body);
+            loadPosters(!!immediate);
 
             if (focus && window.Lampa && Lampa.Controller) {
                 Lampa.Controller.collectionSet(html);
@@ -3702,8 +3729,8 @@
             }
         }
 
-        function appendCard(item, container, lazy) {
-            var card = new Card(item, lazy);
+        function appendCard(item, container) {
+            var card = new Card(item);
             var render = card.render();
 
             render.data('card', card);
@@ -4352,51 +4379,4 @@
          * а активность сменилась (пользователь ушёл с экрана), закрываем её.
          */
         if (Lampa.Listener && Lampa.Listener.follow) {
-            Lampa.Listener.follow('activity', function () {
-                if (qrModalClose) qrModalClose();
-            });
-        }
-
-        /**
-         * Страховка от потерянного фокуса.
-         *
-         * Если каталог активен, а в нём нет ни одного сфокусированного элемента
-         * (бывает после закрытия ввода или меню по «Назад»), ставим фокус на
-         * первый элемент. Без этого пульт «мёртв» и помогает только перезапуск.
-         */
-        $(document).on('keydown', function () {
-            if (!window.Lampa || !Lampa.Controller) return;
-
-            var module = $('.Shikimori-module');
-
-            if (!module.length) return;
-            if (module.find('.selector.focus').length) return;
-
-            var current = null;
-
-            try {
-                current = Lampa.Controller.enabled ? Lampa.Controller.enabled() : null;
-            } catch (e) {
-                return;
-            }
-
-            if (!current || current.name !== 'content') return;
-
-            Lampa.Controller.collectionSet(module);
-
-            var first = module.find('.selector');
-
-            if (first.length) Lampa.Controller.collectionFocus(first[0], module);
-        });
-
-        if (window.appready) {
-            addMenu();
-        } else {
-            Lampa.Listener.follow('app', function (e) {
-                if (e.type === 'ready') addMenu();
-            });
-        }
-    }
-
-    start();
-})();
+            Lampa.Listener.fol
