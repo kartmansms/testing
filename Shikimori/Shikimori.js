@@ -1,5 +1,5 @@
 /**
- * Shikimori Plugin for Lampa v3.2.13
+ * Shikimori Plugin for Lampa v3.2.14
  *
  * Интеграция базы данных аниме Shikimori для медиа-центра Lampa.
  * Каталог, поиск, фильтры, сезоны, списки пользователя, карточки полной страницы.
@@ -12,6 +12,13 @@
  * - Внедрение оценки Shikimori и кнопки списка на полную страницу
  * - Навигация ТВ-пулем с восстановлением фокуса
  * - Настройки: язык, размер карточек, домен Shikimori
+ *
+ * Изменения 3.2.14:
+ * - Кнопка «Видео» на полной странице: показывает видео, привязанные к аниме
+ *   на Shikimori (озвучка, субтитры, промо). Открывает embed-плеер хостинга
+ *   во встроенном браузере Lampa (Lampa.Iframe). Своего видеохостинга
+ *   у Shikimori нет — в базе только ссылки на VK, OK, Rutube, Coub, Vimeo,
+ *   YouTube, поэтому прямого mp4/HLS для штатного плеера не существует
  *
  * Изменения 3.2.13:
  * - Постеры в каталоге грузятся порциями по таймеру, а не через
@@ -3880,6 +3887,7 @@
             episodesAired: item.episodesAired || 0,
             genres: item.genres || [],
             userRate: item.userRate || item.user_rate || null,
+            videos: item.videos || [],
             airedOn: {
                 year: item.airedOn && item.airedOn.year ? String(item.airedOn.year) :
                        item.aired_on ? String(item.aired_on).substring(0, 4) : ''
@@ -3910,6 +3918,7 @@
             'airedOn { year date } ' +
             'poster { mainUrl main2xUrl previewUrl miniUrl originalUrl } ' +
             'genres { id name russian } ' +
+            'videos { id name kind url playerUrl } ' +
             userRateField() +
             '} }';
 
@@ -4126,6 +4135,127 @@
         );
     }
 
+    /** Создать кнопку «Видео» для полной страницы (видео с Shikimori). */
+    function createShikimoriVideosButton() {
+        return $(
+            '<div class="full-start__button full-start-new__button selector shikimori-full-list-button shikimori-videos-button" title="Видео с Shikimori" aria-label="Видео с Shikimori" data-title="Видео с Shikimori">' +
+                '<svg viewBox="0 0 64 64" width="1.75em" height="1.75em" fill="none" xmlns="http://www.w3.org/2000/svg">' +
+                    '<circle cx="32" cy="32" r="22" stroke="currentColor" stroke-width="4"/>' +
+                    '<path d="M27 23.5 43 32 27 40.5Z" fill="currentColor"/>' +
+                '</svg>' +
+                '<span class="shikimori-full-list-button__text">Видео</span>' +
+            '</div>'
+        );
+    }
+
+    /**
+     * Вставить кнопку в панель кнопок полной страницы.
+     * @param {jQuery} page - Страница
+     * @param {jQuery|HTMLElement} btn - Кнопка
+     */
+    function insertFullButton(page, btn) {
+        var buttons = page.find(
+            '.full-start__buttons, ' +
+            '.full-start-new__buttons, ' +
+            '.full-start__buttons-line, ' +
+            '.full-start-new__buttons-line, ' +
+            '.full__buttons'
+        ).first();
+
+        if (buttons.length) {
+            var children = buttons.children('.selector');
+
+            if (children.length) children.last().before(btn);
+            else buttons.append(btn);
+
+            return;
+        }
+
+        var fallbackPlace = page.find('.full-start__body, .full-start-new__body, .full').first();
+
+        if (fallbackPlace.length) fallbackPlace.append(btn);
+        else page.append(btn);
+    }
+
+    /** Название типа видео Shikimori для меню. */
+    function videoKindName(kind) {
+        var map = {
+            fandub: 'озвучка',
+            subtitles: 'субтитры',
+            raw: 'оригинал',
+            pv: 'промо',
+            unknown: 'видео'
+        };
+
+        return map[kind] || (kind ? String(kind) : 'видео');
+    }
+
+    /**
+     * Список видео Shikimori для этого аниме.
+     *
+     * Shikimori не хранит видео: в базе лежат ссылки на внешние хостинги
+     * (VK, OK, Rutube, Coub, Vimeo, YouTube), а `playerUrl` — embed-плеер
+     * хостинга. Прямого mp4/HLS в ответе нет, поэтому на ТВ остаётся открыть
+     * тот же embed во встроенном браузере Lampa (Lampa.Iframe).
+     *
+     * @param {Object} anime - Маппинг данных аниме с полем videos
+     */
+    function openShikimoriVideos(anime) {
+        var items = [];
+
+        for (var i = 0; i < anime.videos.length; i++) {
+            var video = anime.videos[i];
+            var url = video.playerUrl || video.player_url || video.url;
+
+            if (!url) continue;
+
+            var title = videoKindName(video.kind);
+
+            if (video.name) title += ': ' + video.name;
+
+            items.push({ title: title, value: url });
+        }
+
+        if (!items.length) {
+            notify('Shikimori: видео не найдено');
+            return;
+        }
+
+        Lampa.Select.show({
+            title: 'Видео на Shikimori',
+            items: items,
+            onSelect: function (item) {
+                openShikimoriVideoPage(item.value);
+            },
+            onBack: function () {
+                restoreScreenFocus();
+            }
+        });
+    }
+
+    /**
+     * Показать embed-плеер хостинга во встроенном браузере Lampa.
+     * @param {string} url - Ссылка на плеер хостинга
+     */
+    function openShikimoriVideoPage(url) {
+        if (!window.Lampa || !Lampa.Iframe || !Lampa.Iframe.show) {
+            notify('В этой версии Lampa нет встроенного браузера');
+            return;
+        }
+
+        /* без autoplay плеер хостинга встанет на паузе, а управлять им с пульта нельзя */
+        if (url.indexOf('autoplay=') === -1) {
+            url += (url.indexOf('?') === -1 ? '?' : '&') + 'autoplay=1';
+        }
+
+        Lampa.Iframe.show({
+            url: url,
+            onBack: function () {
+                restoreScreenFocus();
+            }
+        });
+    }
+
     /**
      * Подставить постер Shikimori, если постер TMDB не загрузился.
      *
@@ -4205,31 +4335,9 @@
         }
 
         if (!page.find('.shikimori-full-list-button').length) {
-            var buttons = page.find(
-                '.full-start__buttons, ' +
-                '.full-start-new__buttons, ' +
-                '.full-start__buttons-line, ' +
-                '.full-start-new__buttons-line, ' +
-                '.full__buttons'
-            ).first();
-
             var listBtn = createShikimoriFullListButton();
 
-            if (buttons.length) {
-                var children = buttons.children('.selector');
-
-                if (children.length) {
-                    children.last().before(listBtn);
-                } else {
-                    buttons.append(listBtn);
-                }
-            } else {
-                var fallbackPlace = page.find('.full-start__body, .full-start-new__body, .full').first();
-
-                if (fallbackPlace.length) fallbackPlace.append(listBtn);
-                else page.append(listBtn);
-            }
-
+            insertFullButton(page, listBtn);
             initShikimoriListButton(listBtn, anime);
 
             setTimeout(function () {
@@ -4239,6 +4347,27 @@
                     }
                 } catch (e) {}
             }, 100);
+        }
+
+        /**
+         * Видео с Shikimori: в базе лежат ссылки на внешние хостинги (VK, OK,
+         * Rutube, Coub, Vimeo, YouTube), своего видеохостинга у сайта нет.
+         */
+        if (anime.videos && anime.videos.length && !page.find('.shikimori-videos-button').length) {
+            var videoBtn = createShikimoriVideosButton();
+
+            insertFullButton(page, videoBtn);
+
+            videoBtn.on('hover:enter click tap mouseup', function (e) {
+                if (e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+
+                openShikimoriVideos(anime);
+
+                return false;
+            });
         }
     }
 
@@ -4379,4 +4508,51 @@
          * а активность сменилась (пользователь ушёл с экрана), закрываем её.
          */
         if (Lampa.Listener && Lampa.Listener.follow) {
-            Lampa.Listener.fol
+            Lampa.Listener.follow('activity', function () {
+                if (qrModalClose) qrModalClose();
+            });
+        }
+
+        /**
+         * Страховка от потерянного фокуса.
+         *
+         * Если каталог активен, а в нём нет ни одного сфокусированного элемента
+         * (бывает после закрытия ввода или меню по «Назад»), ставим фокус на
+         * первый элемент. Без этого пульт «мёртв» и помогает только перезапуск.
+         */
+        $(document).on('keydown', function () {
+            if (!window.Lampa || !Lampa.Controller) return;
+
+            var module = $('.Shikimori-module');
+
+            if (!module.length) return;
+            if (module.find('.selector.focus').length) return;
+
+            var current = null;
+
+            try {
+                current = Lampa.Controller.enabled ? Lampa.Controller.enabled() : null;
+            } catch (e) {
+                return;
+            }
+
+            if (!current || current.name !== 'content') return;
+
+            Lampa.Controller.collectionSet(module);
+
+            var first = module.find('.selector');
+
+            if (first.length) Lampa.Controller.collectionFocus(first[0], module);
+        });
+
+        if (window.appready) {
+            addMenu();
+        } else {
+            Lampa.Listener.follow('app', function (e) {
+                if (e.type === 'ready') addMenu();
+            });
+        }
+    }
+
+    start();
+})();
