@@ -1,5 +1,5 @@
 /**
- * Shikimori Plugin for Lampa v3.2.15
+ * Shikimori Plugin for Lampa v3.2.16
  *
  * Интеграция базы данных аниме Shikimori для медиа-центра Lampa.
  * Каталог, поиск, фильтры, сезоны, списки пользователя, карточки полной страницы.
@@ -13,17 +13,20 @@
  * - Навигация ТВ-пулем с восстановлением фокуса
  * - Настройки: язык, размер карточек, домен Shikimori
  *
+ * Изменения 3.2.16:
+ * - Убраны фильтры «Студия» и «Лицензия» (вместе со справочником студий,
+ *   запросом /api/studios и полем licensors в запросе каталога)
+ * - Убрана сортировка «Рейтинг Shikimori» — осталась обычная «Рейтинг»
+ *
  * Изменения 3.2.15 (фильтры):
  * - Новые фильтры: количество серий (до 12 / 13–24 / 48+), темы, длительность
- *   серии, возрастной рейтинг, студия и лицензия
+ *   серии и возрастной рейтинг
  * - Жанры и темы разделены по полю kind справочника Shikimori: в «Жанрах»
  *   остались жанры и демография, в «Темах» — только темы (пересечений нет)
  * - Темы фильтруются тем же аргументом genre (в Shikimori это один справочник)
- * - Студия: справочник /api/studios кешируется на 30 дней, выбор через поиск
- *   по части названия (в справочнике больше тысячи студий)
- * - Количество серий и лицензия фильтруются локально: в GraphQL таких
- *   аргументов нет. Если страница отсеялась целиком, каталог подгружает
- *   следующую (до трёх раз), чтобы экран не пустел
+ * - Количество серий фильтруется локально: в GraphQL такого аргумента нет.
+ *   Если страница отсеялась целиком, каталог подгружает следующую
+ *   (до трёх раз), чтобы экран не пустел
  *
  * Изменения 3.2.14:
  * - Кнопка «Видео» на полной странице: показывает видео, привязанные к аниме
@@ -555,7 +558,6 @@
         var map = {
             popularity: 'популярность',
             ranked: 'рейтинг',
-            ranked_shiki: 'рейтинг Shikimori',
             name: 'название',
             aired_on: 'дата выхода'
         };
@@ -625,10 +627,10 @@
     }
 
     /**
-     * Локальные фильтры, которых нет в GraphQL: количество серий и лицензия.
+     * Локальный фильтр по количеству серий.
      *
-     * Эпизоды Shikimori не отдаёт аргументом, а лицензиара — только полем
-     * `licensors`. Поэтому фильтруем уже полученную страницу. Если после
+     * В GraphQL у Shikimori такого аргумента нет (на сайте фильтра по числу
+     * серий тоже нет), поэтому фильтруем уже полученную страницу. Если после
      * фильтрации не осталось ничего, каталог догружает следующую страницу
      * (см. load()), чтобы экран не пустел.
      *
@@ -637,10 +639,9 @@
      * @returns {Array} Отфильтрованный список
      */
     function applyLocalFilters(list, params) {
-        if (!params.episodes && !params.licence) return list;
+        if (!params.episodes) return list;
 
         var out = [];
-        var licence = String(params.licence || '').toLowerCase();
 
         for (var i = 0; i < list.length; i++) {
             var item = list[i];
@@ -650,64 +651,10 @@
             if (params.episodes === 'medium' && !(episodes >= 13 && episodes <= 24)) continue;
             if (params.episodes === 'long' && !(episodes >= 48)) continue;
 
-            if (licence) {
-                var licensors = item.licensors || [];
-                var found = false;
-
-                for (var j = 0; j < licensors.length; j++) {
-                    if (String(licensors[j]).toLowerCase().indexOf(licence) !== -1) {
-                        found = true;
-                        break;
-                    }
-                }
-
-                if (!found) continue;
-            }
-
             out.push(item);
         }
 
         return out;
-    }
-
-    // ─── Studios ───────────────────────────────────────────────────────
-
-    var STUDIOS_CACHE_KEY = 'shikimori_studios_cache_v1';
-
-    /**
-     * Загрузить список студий Shikimori (кеш на 30 дней).
-     * @param {Function} callback - Вызывается с массивом {id, name}
-     */
-    function loadStudios(callback) {
-        var cache = storageGet(STUDIOS_CACHE_KEY, null);
-        var TTL = 30 * 86400000;
-
-        if (cache && cache.list && cache.list.length && cache.ts && (Date.now() - cache.ts) < TTL) {
-            callback(cache.list);
-            return;
-        }
-
-        apiGetJson(getShikiHost() + '/api/studios', function (list) {
-            var studios = [];
-
-            if (Array.isArray(list)) {
-                for (var i = 0; i < list.length; i++) {
-                    if (!list[i] || !list[i].id || !list[i].name) continue;
-
-                    studios.push({ id: list[i].id, name: list[i].name });
-                }
-            }
-
-            if (!studios.length) {
-                callback([]);
-                return;
-            }
-
-            storageSet(STUDIOS_CACHE_KEY, { list: studios, ts: Date.now() });
-            callback(studios);
-        }, function () {
-            callback([]);
-        });
     }
 
     // ─── Titles ────────────────────────────────────────────────────────
@@ -1502,7 +1449,6 @@
         var orderMap = {
             popularity: 'popularity',
             ranked: 'ranked',
-            ranked_shiki: 'ranked_shiki',
             aired_on: 'aired_on',
             name: 'name'
         };
@@ -1526,7 +1472,6 @@
 
         if (params.duration) args.push('duration: ' + gqlString(params.duration));
         if (params.rating) args.push('rating: ' + gqlString(params.rating));
-        if (params.studio) args.push('studio: ' + gqlString(params.studio));
 
         /**
          * Фильтр по списку пользователя. Требует Authorization —
@@ -1543,7 +1488,7 @@
 
         var query = '{ animes(' + args.join(', ') + ') { ' +
             'id malId name russian english kind status score ' +
-            'episodes episodesAired season isCensored rating licensors ' +
+            'episodes episodesAired season isCensored rating ' +
             'airedOn { year date } ' +
             'poster { mainUrl main2xUrl previewUrl miniUrl originalUrl } ' +
             'genres { id name russian } ' +
@@ -2677,9 +2622,7 @@
             params.theme || '',
             params.duration || '',
             params.rating || '',
-            params.studio || '',
             params.episodes || '',
-            params.licence || '',
             params.mylist || ''
         ].join('|');
     }
@@ -2818,6 +2761,9 @@
 
         params.page = 1;
 
+        /* запомним, выбрал ли пользователь сортировку явно (для галочки «По умолчанию») */
+        var sortExplicit = !!params.sort;
+
         if (!params.sort) params.sort = readSettings().default_sort;
 
         this.render = function () {
@@ -2933,10 +2879,7 @@
                     theme_title: '',
                     duration: '',
                     rating: '',
-                    studio: '',
-                    studio_title: '',
                     episodes: '',
-                    licence: '',
                     mylist: ''
                 });
             });
@@ -3014,10 +2957,7 @@
                     theme_title: '',
                     duration: '',
                     rating: '',
-                    studio: '',
-                    studio_title: '',
                     episodes: '',
-                    licence: '',
                     mylist: ''
                 }, true);
             }
@@ -3092,10 +3032,7 @@
                     theme_title: '',
                     duration: '',
                     rating: '',
-                    studio: '',
-                    studio_title: '',
-                    episodes: '',
-                    licence: ''
+                    episodes: ''
                 }, values));
             });
 
@@ -3124,8 +3061,6 @@
             if (params.theme) parts.push('тема: ' + (params.theme_title || params.theme));
             if (params.duration) parts.push('длительность: ' + durationTitle(params.duration));
             if (params.rating) parts.push('рейтинг: ' + ratingTitle(params.rating));
-            if (params.studio) parts.push('студия: ' + (params.studio_title || params.studio));
-            if (params.licence) parts.push('лицензия: ' + params.licence);
             if (params.sort && params.sort !== readSettings().default_sort) parts.push('сортировка: ' + sortName(params.sort));
 
             active.html(parts.length ? '<span>Активно:</span> ' + esc(parts.join(' / ')) : '<span>Shikimori</span> быстрый каталог аниме');
@@ -3147,7 +3082,6 @@
 
             if (!next.genre) delete next.genre_title;
             if (!next.theme) delete next.theme_title;
-            if (!next.studio) delete next.studio_title;
             if (!next.sort) next.sort = readSettings().default_sort;
 
             Lampa.Activity.push({
@@ -3165,10 +3099,7 @@
                 theme_title: next.theme_title || '',
                 duration: next.duration || '',
                 rating: next.rating || '',
-                studio: next.studio || '',
-                studio_title: next.studio_title || '',
                 episodes: next.episodes || '',
-                licence: next.licence || '',
                 sort: next.sort || readSettings().default_sort,
                 mylist: next.mylist || ''
             });
@@ -3216,10 +3147,7 @@
                                 theme_title: '',
                                 duration: '',
                                 rating: '',
-                                studio: '',
-                                studio_title: '',
-                                episodes: '',
-                                licence: ''
+                                episodes: ''
                             });
                         },
                         onBack: function () {
@@ -3306,14 +3234,6 @@
                     {
                         title: 'Возрастной рейтинг: ' + (params.rating ? ratingTitle(params.rating) : 'любой'),
                         value: 'rating'
-                    },
-                    {
-                        title: 'Студия: ' + (params.studio_title || 'любой'),
-                        value: 'studio'
-                    },
-                    {
-                        title: 'Лицензия: ' + (params.licence || 'любая'),
-                        value: 'licence'
                     }
                 ];
 
@@ -3336,8 +3256,6 @@
                         else if (item.value === 'theme') openFilterThemeMenu(list, reason);
                         else if (item.value === 'duration') openFilterDurationMenu();
                         else if (item.value === 'rating') openFilterRatingMenu();
-                        else if (item.value === 'studio') openFilterStudioMenu();
-                        else if (item.value === 'licence') openFilterLicenceMenu();
                         else if (item.value === 'reset') {
                             openWith({
                                 sort: readSettings().default_sort,
@@ -3350,10 +3268,7 @@
                                 theme_title: '',
                                 duration: '',
                                 rating: '',
-                                studio: '',
-                                studio_title: '',
                                 episodes: '',
-                                licence: '',
                                 page: 1
                             });
                         }
@@ -3373,18 +3288,17 @@
          */
         function hasFilterSelection() {
             return !!(params.kind || params.status || params.season || params.genre || params.theme ||
-                params.duration || params.rating || params.studio || params.episodes || params.licence ||
+                params.duration || params.rating || params.episodes ||
                 (params.sort && params.sort !== readSettings().default_sort));
         }
 
         function openFilterSortMenu(genres) {
             var current = params.sort || readSettings().default_sort;
             var items = [
-                { title: selectedTitle(!params.sort || params.sort === readSettings().default_sort, 'По умолчанию'), value: '' },
-                { title: selectedTitle(current === 'popularity', 'Популярность'), value: 'popularity' },
-                { title: selectedTitle(current === 'ranked', 'Рейтинг'), value: 'ranked' },
-                { title: selectedTitle(current === 'ranked_shiki', 'Рейтинг Shikimori'), value: 'ranked_shiki' },
-                { title: selectedTitle(current === 'aired_on', 'Дата выхода'), value: 'aired_on' }
+                { title: selectedTitle(!sortExplicit, 'По умолчанию'), value: '' },
+                { title: selectedTitle(sortExplicit && params.sort === 'popularity', 'Популярность'), value: 'popularity' },
+                { title: selectedTitle(sortExplicit && params.sort === 'ranked', 'Рейтинг'), value: 'ranked' },
+                { title: selectedTitle(sortExplicit && params.sort === 'aired_on', 'Дата выхода'), value: 'aired_on' }
             ];
 
             Lampa.Select.show({
@@ -3593,66 +3507,6 @@
                 onBack: function () {
                     openFilters();
                 }
-            });
-        }
-
-        /**
-         * Студия: справочник большой (больше тысячи записей), поэтому сначала
-         * вводим часть названия, потом выбираем из совпадений.
-         */
-        function openFilterStudioMenu() {
-            askText('Студия (часть названия)', params.studio_title || '', function (query) {
-                if (!query) {
-                    openWith({ studio: '', studio_title: '', page: 1 });
-                    return;
-                }
-
-                notify('Загрузка студий...');
-
-                loadStudios(function (list) {
-                    var needle = String(query).toLowerCase();
-                    var items = [{ title: selectedTitle(!params.studio, 'Любой'), value: '' }];
-
-                    for (var i = 0; i < list.length && items.length <= 40; i++) {
-                        if (String(list[i].name).toLowerCase().indexOf(needle) === -1) continue;
-
-                        items.push({
-                            title: selectedTitle(String(params.studio || '') === String(list[i].id), list[i].name),
-                            value: String(list[i].id),
-                            studio_title: list[i].name
-                        });
-                    }
-
-                    if (items.length === 1) {
-                        notify('Студия не найдена');
-                        return;
-                    }
-
-                    Lampa.Select.show({
-                        title: 'Студия: ' + query,
-                        items: items,
-                        onSelect: function (item) {
-                            openWith({
-                                studio: item.value,
-                                studio_title: item.studio_title || '',
-                                page: 1
-                            });
-                        },
-                        onBack: function () {
-                            openFilters();
-                        }
-                    });
-                });
-            });
-        }
-
-        /**
-         * Лицензия. В API Shikimori фильтра по лицензиару нет (и на сайте его
-         * тоже нет), поэтому ищем по полю `licensors` локально по подстроке.
-         */
-        function openFilterLicenceMenu() {
-            askText('Лицензия (часть названия)', params.licence || '', function (value) {
-                openWith({ licence: value || '', page: 1 });
             });
         }
 
@@ -4044,7 +3898,7 @@
 
                 if (!append) body.empty();
 
-                /* rawTotal — сколько пришло до локальных фильтров (серии, лицензия) */
+                /* rawTotal — сколько пришло до локального фильтра по сериям */
                 var total = rawTotal === undefined ? data.length : rawTotal;
 
                 if (total < PAGE_LIMIT) ended = true;
@@ -4343,7 +4197,6 @@
             episodesAired: item.episodesAired || 0,
             genres: item.genres || [],
             userRate: item.userRate || item.user_rate || null,
-            licensors: item.licensors || [],
             videos: item.videos || [],
             airedOn: {
                 year: item.airedOn && item.airedOn.year ? String(item.airedOn.year) :
