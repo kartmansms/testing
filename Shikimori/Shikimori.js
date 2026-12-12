@@ -1,5 +1,5 @@
 /**
- * Shikimori Plugin for Lampa v3.2.14
+ * Shikimori Plugin for Lampa v3.2.15
  *
  * Интеграция базы данных аниме Shikimori для медиа-центра Lampa.
  * Каталог, поиск, фильтры, сезоны, списки пользователя, карточки полной страницы.
@@ -12,6 +12,18 @@
  * - Внедрение оценки Shikimori и кнопки списка на полную страницу
  * - Навигация ТВ-пулем с восстановлением фокуса
  * - Настройки: язык, размер карточек, домен Shikimori
+ *
+ * Изменения 3.2.15 (фильтры):
+ * - Новые фильтры: количество серий (до 12 / 13–24 / 48+), темы, длительность
+ *   серии, возрастной рейтинг, студия и лицензия
+ * - Жанры и темы разделены по полю kind справочника Shikimori: в «Жанрах»
+ *   остались жанры и демография, в «Темах» — только темы (пересечений нет)
+ * - Темы фильтруются тем же аргументом genre (в Shikimori это один справочник)
+ * - Студия: справочник /api/studios кешируется на 30 дней, выбор через поиск
+ *   по части названия (в справочнике больше тысячи студий)
+ * - Количество серий и лицензия фильтруются локально: в GraphQL таких
+ *   аргументов нет. Если страница отсеялась целиком, каталог подгружает
+ *   следующую (до трёх раз), чтобы экран не пустел
  *
  * Изменения 3.2.14:
  * - Кнопка «Видео» на полной странице: показывает видео, привязанные к аниме
@@ -137,7 +149,7 @@
     window.plugin_shikimori_ready = true;
 
     var SETTINGS_KEY = 'shikimori_settings_v2';
-    var GENRES_CACHE_KEY = 'shikimori_genres_cache_v1';
+    var GENRES_CACHE_KEY = 'shikimori_genres_cache_v2';
     var TMDB_CACHE_KEY = 'shikimori_tmdb_cache_v1';
     var POSTER_CACHE_KEY = 'shikimori_poster_cache_v1';
     var AUTH_KEY = 'shikimori_auth_v1';
@@ -549,6 +561,153 @@
         };
 
         return map[sort] || sort || '';
+    }
+
+    // ─── Filter Options ────────────────────────────────────────────────
+
+    /** Длительность серии — значения Shikimori (аргумент `duration`). */
+    var DURATION_OPTIONS = [
+        { value: 'S', title: 'до 10 мин' },
+        { value: 'D', title: '10–30 мин' },
+        { value: 'F', title: 'от 30 мин' }
+    ];
+
+    /** Возрастной рейтинг — значения Shikimori (аргумент `rating`). */
+    var RATING_OPTIONS = [
+        { value: 'g', title: 'G — для всех' },
+        { value: 'pg', title: 'PG — детям' },
+        { value: 'pg_13', title: 'PG-13 — 13+' },
+        { value: 'r', title: 'R-17 — 17+' },
+        { value: 'r_plus', title: 'R+ — 17+ с оговорками' },
+        { value: 'rx', title: 'Rx — 18+' }
+    ];
+
+    /**
+     * Количество серий. В GraphQL такого аргумента нет (на сайте Shikimori
+     * фильтра по числу серий тоже нет), поэтому фильтруем локально.
+     */
+    var EPISODES_OPTIONS = [
+        { value: 'short', title: 'до 12 серий' },
+        { value: 'medium', title: '13–24 серии' },
+        { value: 'long', title: '48 и больше' }
+    ];
+
+    /** Название варианта длительности по значению. */
+    function durationTitle(value) {
+        for (var i = 0; i < DURATION_OPTIONS.length; i++) {
+            if (DURATION_OPTIONS[i].value === value) return DURATION_OPTIONS[i].title;
+        }
+
+        return value || '';
+    }
+
+    /** Название возрастного рейтинга по значению. */
+    function ratingTitle(value) {
+        for (var i = 0; i < RATING_OPTIONS.length; i++) {
+            if (RATING_OPTIONS[i].value === value) return RATING_OPTIONS[i].title;
+        }
+
+        return value || '';
+    }
+
+    /** Название варианта количества серий по значению. */
+    function episodesTitle(value) {
+        for (var i = 0; i < EPISODES_OPTIONS.length; i++) {
+            if (EPISODES_OPTIONS[i].value === value) return EPISODES_OPTIONS[i].title;
+        }
+
+        return value || '';
+    }
+
+    /** Тема это или жанр — по полю kind из GraphQL. */
+    function isThemeGenre(genre) {
+        return String((genre && genre.kind) || '').toLowerCase() === 'theme';
+    }
+
+    /**
+     * Локальные фильтры, которых нет в GraphQL: количество серий и лицензия.
+     *
+     * Эпизоды Shikimori не отдаёт аргументом, а лицензиара — только полем
+     * `licensors`. Поэтому фильтруем уже полученную страницу. Если после
+     * фильтрации не осталось ничего, каталог догружает следующую страницу
+     * (см. load()), чтобы экран не пустел.
+     *
+     * @param {Array} list - Маппинг аниме
+     * @param {Object} params - Параметры каталога
+     * @returns {Array} Отфильтрованный список
+     */
+    function applyLocalFilters(list, params) {
+        if (!params.episodes && !params.licence) return list;
+
+        var out = [];
+        var licence = String(params.licence || '').toLowerCase();
+
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            var episodes = parseInt(item.episodes, 10) || 0;
+
+            if (params.episodes === 'short' && !(episodes > 0 && episodes <= 12)) continue;
+            if (params.episodes === 'medium' && !(episodes >= 13 && episodes <= 24)) continue;
+            if (params.episodes === 'long' && !(episodes >= 48)) continue;
+
+            if (licence) {
+                var licensors = item.licensors || [];
+                var found = false;
+
+                for (var j = 0; j < licensors.length; j++) {
+                    if (String(licensors[j]).toLowerCase().indexOf(licence) !== -1) {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found) continue;
+            }
+
+            out.push(item);
+        }
+
+        return out;
+    }
+
+    // ─── Studios ───────────────────────────────────────────────────────
+
+    var STUDIOS_CACHE_KEY = 'shikimori_studios_cache_v1';
+
+    /**
+     * Загрузить список студий Shikimori (кеш на 30 дней).
+     * @param {Function} callback - Вызывается с массивом {id, name}
+     */
+    function loadStudios(callback) {
+        var cache = storageGet(STUDIOS_CACHE_KEY, null);
+        var TTL = 30 * 86400000;
+
+        if (cache && cache.list && cache.list.length && cache.ts && (Date.now() - cache.ts) < TTL) {
+            callback(cache.list);
+            return;
+        }
+
+        apiGetJson(getShikiHost() + '/api/studios', function (list) {
+            var studios = [];
+
+            if (Array.isArray(list)) {
+                for (var i = 0; i < list.length; i++) {
+                    if (!list[i] || !list[i].id || !list[i].name) continue;
+
+                    studios.push({ id: list[i].id, name: list[i].name });
+                }
+            }
+
+            if (!studios.length) {
+                callback([]);
+                return;
+            }
+
+            storageSet(STUDIOS_CACHE_KEY, { list: studios, ts: Date.now() });
+            callback(studios);
+        }, function () {
+            callback([]);
+        });
     }
 
     // ─── Titles ────────────────────────────────────────────────────────
@@ -1298,7 +1457,7 @@
             return;
         }
 
-        gqlQuery('{ genres(entryType: Anime) { id name russian } }', function (data) {
+        gqlQuery('{ genres(entryType: Anime) { id name russian kind } }', function (data) {
             if (!data || !data.genres || !data.genres.length) {
                 callback([], 'empty');
                 return;
@@ -1353,7 +1512,21 @@
         if (params.kind) args.push('kind: ' + gqlString(params.kind));
         if (params.status) args.push('status: ' + gqlString(params.status));
         if (params.season) args.push('season: ' + gqlString(params.season));
-        if (params.genre) args.push('genre: ' + gqlString(params.genre));
+
+        /**
+         * Жанры и темы в Shikimori — один справочник (genre_v2) с разным `kind`.
+         * Аргумент `genre` принимает список id через запятую, поэтому жанр
+         * и тема складываются в один список.
+         */
+        var genreIds = [];
+
+        if (params.genre) genreIds.push(params.genre);
+        if (params.theme) genreIds.push(params.theme);
+        if (genreIds.length) args.push('genre: ' + gqlString(genreIds.join(',')));
+
+        if (params.duration) args.push('duration: ' + gqlString(params.duration));
+        if (params.rating) args.push('rating: ' + gqlString(params.rating));
+        if (params.studio) args.push('studio: ' + gqlString(params.studio));
 
         /**
          * Фильтр по списку пользователя. Требует Authorization —
@@ -1370,7 +1543,7 @@
 
         var query = '{ animes(' + args.join(', ') + ') { ' +
             'id malId name russian english kind status score ' +
-            'episodes episodesAired season isCensored rating ' +
+            'episodes episodesAired season isCensored rating licensors ' +
             'airedOn { year date } ' +
             'poster { mainUrl main2xUrl previewUrl miniUrl originalUrl } ' +
             'genres { id name russian } ' +
@@ -1390,7 +1563,8 @@
                 if (mappedItem) mapped.push(mappedItem);
             }
 
-            oncomplete(mapped);
+            /* второй аргумент — сколько пришло до локальных фильтров (для пагинации) */
+            oncomplete(applyLocalFilters(mapped, params), mapped.length);
         }, function (message) {
             /**
              * У Shikimori ограничение сложности запроса (max_complexity 190).
@@ -2500,6 +2674,12 @@
             params.status || '',
             params.season || '',
             params.genre || '',
+            params.theme || '',
+            params.duration || '',
+            params.rating || '',
+            params.studio || '',
+            params.episodes || '',
+            params.licence || '',
             params.mylist || ''
         ].join('|');
     }
@@ -2620,6 +2800,7 @@
         var loading = false;
         var ended = false;
         var autoLoading = false;
+        var refill = 0;
 
         /**
          * Состояние списка этого каталога.
@@ -2748,6 +2929,14 @@
                     season: '',
                     genre: '',
                     genre_title: '',
+                    theme: '',
+                    theme_title: '',
+                    duration: '',
+                    rating: '',
+                    studio: '',
+                    studio_title: '',
+                    episodes: '',
+                    licence: '',
                     mylist: ''
                 });
             });
@@ -2821,6 +3010,14 @@
                     season: '',
                     genre: '',
                     genre_title: '',
+                    theme: '',
+                    theme_title: '',
+                    duration: '',
+                    rating: '',
+                    studio: '',
+                    studio_title: '',
+                    episodes: '',
+                    licence: '',
                     mylist: ''
                 }, true);
             }
@@ -2889,7 +3086,17 @@
             });
 
             bindPress(btn, function () {
-                openWith(values);
+                /* пресет сбрасывает все фильтры, кроме перечисленных в values */
+                openWith($.extend({
+                    theme: '',
+                    theme_title: '',
+                    duration: '',
+                    rating: '',
+                    studio: '',
+                    studio_title: '',
+                    episodes: '',
+                    licence: ''
+                }, values));
             });
 
             quick.append(btn);
@@ -2910,9 +3117,15 @@
             if (params.mylist) parts.push('список: ' + mylistMap[params.mylist]);
             if (params.search) parts.push('поиск: ' + params.search);
             if (params.kind) parts.push('тип: ' + kindName(params.kind));
+            if (params.episodes) parts.push('серии: ' + episodesTitle(params.episodes));
             if (params.status) parts.push('статус: ' + statusName(params.status));
             if (params.season) parts.push('сезон: ' + seasonName(params.season));
             if (params.genre) parts.push('жанр: ' + (params.genre_title || params.genre));
+            if (params.theme) parts.push('тема: ' + (params.theme_title || params.theme));
+            if (params.duration) parts.push('длительность: ' + durationTitle(params.duration));
+            if (params.rating) parts.push('рейтинг: ' + ratingTitle(params.rating));
+            if (params.studio) parts.push('студия: ' + (params.studio_title || params.studio));
+            if (params.licence) parts.push('лицензия: ' + params.licence);
             if (params.sort && params.sort !== readSettings().default_sort) parts.push('сортировка: ' + sortName(params.sort));
 
             active.html(parts.length ? '<span>Активно:</span> ' + esc(parts.join(' / ')) : '<span>Shikimori</span> быстрый каталог аниме');
@@ -2933,6 +3146,8 @@
             }
 
             if (!next.genre) delete next.genre_title;
+            if (!next.theme) delete next.theme_title;
+            if (!next.studio) delete next.studio_title;
             if (!next.sort) next.sort = readSettings().default_sort;
 
             Lampa.Activity.push({
@@ -2946,6 +3161,14 @@
                 season: next.season || '',
                 genre: next.genre || '',
                 genre_title: next.genre_title || '',
+                theme: next.theme || '',
+                theme_title: next.theme_title || '',
+                duration: next.duration || '',
+                rating: next.rating || '',
+                studio: next.studio || '',
+                studio_title: next.studio_title || '',
+                episodes: next.episodes || '',
+                licence: next.licence || '',
                 sort: next.sort || readSettings().default_sort,
                 mylist: next.mylist || ''
             });
@@ -2988,7 +3211,15 @@
                                 kind: '',
                                 season: '',
                                 genre: '',
-                                genre_title: ''
+                                genre_title: '',
+                                theme: '',
+                                theme_title: '',
+                                duration: '',
+                                rating: '',
+                                studio: '',
+                                studio_title: '',
+                                episodes: '',
+                                licence: ''
                             });
                         },
                         onBack: function () {
@@ -3053,12 +3284,36 @@
                         value: 'kind'
                     },
                     {
+                        title: 'Серии: ' + (params.episodes ? episodesTitle(params.episodes) : 'любой'),
+                        value: 'episodes'
+                    },
+                    {
                         title: 'Статус: ' + (params.status ? statusName(params.status) : 'любой'),
                         value: 'status'
                     },
                     {
                         title: 'Жанр: ' + (params.genre_title || 'любой'),
                         value: 'genre'
+                    },
+                    {
+                        title: 'Темы: ' + (params.theme_title || 'любой'),
+                        value: 'theme'
+                    },
+                    {
+                        title: 'Длительность: ' + (params.duration ? durationTitle(params.duration) : 'любой'),
+                        value: 'duration'
+                    },
+                    {
+                        title: 'Возрастной рейтинг: ' + (params.rating ? ratingTitle(params.rating) : 'любой'),
+                        value: 'rating'
+                    },
+                    {
+                        title: 'Студия: ' + (params.studio_title || 'любой'),
+                        value: 'studio'
+                    },
+                    {
+                        title: 'Лицензия: ' + (params.licence || 'любая'),
+                        value: 'licence'
                     }
                 ];
 
@@ -3075,15 +3330,30 @@
                     onSelect: function (item) {
                         if (item.value === 'sort') openFilterSortMenu(list);
                         else if (item.value === 'kind') openFilterKindMenu(list);
+                        else if (item.value === 'episodes') openFilterEpisodesMenu();
                         else if (item.value === 'status') openFilterStatusMenu(list);
                         else if (item.value === 'genre') openFilterGenreMenu(list, reason);
+                        else if (item.value === 'theme') openFilterThemeMenu(list, reason);
+                        else if (item.value === 'duration') openFilterDurationMenu();
+                        else if (item.value === 'rating') openFilterRatingMenu();
+                        else if (item.value === 'studio') openFilterStudioMenu();
+                        else if (item.value === 'licence') openFilterLicenceMenu();
                         else if (item.value === 'reset') {
                             openWith({
                                 sort: readSettings().default_sort,
                                 kind: '',
                                 status: '',
+                                season: '',
                                 genre: '',
                                 genre_title: '',
+                                theme: '',
+                                theme_title: '',
+                                duration: '',
+                                rating: '',
+                                studio: '',
+                                studio_title: '',
+                                episodes: '',
+                                licence: '',
                                 page: 1
                             });
                         }
@@ -3097,9 +3367,14 @@
             loadGenres(show);
         }
 
+        /**
+         * Есть ли активные фильтры.
+         * Сортировка по умолчанию и пустой сезон фильтрами не считаются.
+         */
         function hasFilterSelection() {
-            return params.kind || params.status || params.genre ||
-                (params.sort && params.sort !== readSettings().default_sort);
+            return !!(params.kind || params.status || params.season || params.genre || params.theme ||
+                params.duration || params.rating || params.studio || params.episodes || params.licence ||
+                (params.sort && params.sort !== readSettings().default_sort));
         }
 
         function openFilterSortMenu(genres) {
@@ -3168,36 +3443,52 @@
             });
         }
 
-        function openFilterGenreMenu(genres, reason) {
+        /**
+         * Меню справочника «Жанры» или «Темы».
+         *
+         * В Shikimori жанры и темы — один справочник genre_v2 с полем `kind`:
+         * `theme` — темы, всё остальное (жанры и демография) — жанры. Разделяем,
+         * чтобы списки не пересекались.
+         *
+         * @param {string} mode - 'genre' или 'theme'
+         * @param {Array} genres - Справочник из API
+         * @param {string} reason - Причина пустого справочника
+         */
+        function openGenreListMenu(mode, genres, reason) {
+            var isTheme = mode === 'theme';
+            var current = isTheme ? params.theme : params.genre;
             var items = [
-                { title: selectedTitle(!params.genre, 'Любой'), value: '' }
+                { title: selectedTitle(!current, 'Любой'), value: '' }
             ];
 
             for (var i = 0; i < genres.length; i++) {
-                if (genres[i] && genres[i].id) {
-                    var genreTitle = genres[i].russian || genres[i].name || genres[i].id;
+                var genre = genres[i];
 
-                    items.push({
-                        title: selectedTitle(String(params.genre || '') === String(genres[i].id), genreTitle),
-                        value: String(genres[i].id),
-                        genre_title: genreTitle
-                    });
-                }
+                if (!genre || !genre.id) continue;
+                if (isThemeGenre(genre) !== isTheme) continue;
+
+                var title = genre.russian || genre.name || genre.id;
+
+                items.push({
+                    title: selectedTitle(String(current || '') === String(genre.id), title),
+                    value: String(genre.id),
+                    genre_title: title
+                });
             }
 
             if (items.length === 1) {
                 /**
-                 * Пустой список жанров раньше выглядел одинаково при любой причине.
+                 * Пустой список раньше выглядел одинаково при любой причине.
                  * На ТВ консоли нет, поэтому причину показываем прямо в меню:
                  * сеть/API — с пунктом повтора, пустой ответ — просто сообщение.
                  */
                 items.push(reason === 'error'
-                    ? { title: 'Жанры не загрузились — повторить', value: 'reload' }
-                    : { title: 'Жанры недоступны', value: 'noop' });
+                    ? { title: (isTheme ? 'Темы' : 'Жанры') + ' не загрузились — повторить', value: 'reload' }
+                    : { title: (isTheme ? 'Темы' : 'Жанры') + ' недоступны', value: 'noop' });
             }
 
             Lampa.Select.show({
-                title: 'Жанры',
+                title: isTheme ? 'Темы' : 'Жанры',
                 items: items,
                 onSelect: function (item) {
                     if (item.value === 'noop') return;
@@ -3208,15 +3499,160 @@
                         return;
                     }
 
-                    openWith({
-                        genre: item.value,
-                        genre_title: item.genre_title || '',
-                        page: 1
-                    });
+                    if (isTheme) {
+                        openWith({
+                            theme: item.value,
+                            theme_title: item.genre_title || '',
+                            page: 1
+                        });
+                    } else {
+                        openWith({
+                            genre: item.value,
+                            genre_title: item.genre_title || '',
+                            page: 1
+                        });
+                    }
                 },
                 onBack: function () {
                     openFilters();
                 }
+            });
+        }
+
+        function openFilterGenreMenu(genres, reason) {
+            openGenreListMenu('genre', genres, reason);
+        }
+
+        function openFilterThemeMenu(genres, reason) {
+            openGenreListMenu('theme', genres, reason);
+        }
+
+        /** Меню количества серий (локальный фильтр, см. applyLocalFilters). */
+        function openFilterEpisodesMenu() {
+            var items = [{ title: selectedTitle(!params.episodes, 'Любой'), value: '' }];
+
+            for (var i = 0; i < EPISODES_OPTIONS.length; i++) {
+                items.push({
+                    title: selectedTitle(params.episodes === EPISODES_OPTIONS[i].value, EPISODES_OPTIONS[i].title),
+                    value: EPISODES_OPTIONS[i].value
+                });
+            }
+
+            Lampa.Select.show({
+                title: 'Количество серий',
+                items: items,
+                onSelect: function (item) {
+                    openWith({ episodes: item.value, page: 1 });
+                },
+                onBack: function () {
+                    openFilters();
+                }
+            });
+        }
+
+        /** Меню длительности серии (серверный аргумент `duration`). */
+        function openFilterDurationMenu() {
+            var items = [{ title: selectedTitle(!params.duration, 'Любой'), value: '' }];
+
+            for (var i = 0; i < DURATION_OPTIONS.length; i++) {
+                items.push({
+                    title: selectedTitle(params.duration === DURATION_OPTIONS[i].value, DURATION_OPTIONS[i].title),
+                    value: DURATION_OPTIONS[i].value
+                });
+            }
+
+            Lampa.Select.show({
+                title: 'Длительность серии',
+                items: items,
+                onSelect: function (item) {
+                    openWith({ duration: item.value, page: 1 });
+                },
+                onBack: function () {
+                    openFilters();
+                }
+            });
+        }
+
+        /** Меню возрастного рейтинга (серверный аргумент `rating`). */
+        function openFilterRatingMenu() {
+            var items = [{ title: selectedTitle(!params.rating, 'Любой'), value: '' }];
+
+            for (var i = 0; i < RATING_OPTIONS.length; i++) {
+                items.push({
+                    title: selectedTitle(params.rating === RATING_OPTIONS[i].value, RATING_OPTIONS[i].title),
+                    value: RATING_OPTIONS[i].value
+                });
+            }
+
+            Lampa.Select.show({
+                title: 'Возрастной рейтинг',
+                items: items,
+                onSelect: function (item) {
+                    openWith({ rating: item.value, page: 1 });
+                },
+                onBack: function () {
+                    openFilters();
+                }
+            });
+        }
+
+        /**
+         * Студия: справочник большой (больше тысячи записей), поэтому сначала
+         * вводим часть названия, потом выбираем из совпадений.
+         */
+        function openFilterStudioMenu() {
+            askText('Студия (часть названия)', params.studio_title || '', function (query) {
+                if (!query) {
+                    openWith({ studio: '', studio_title: '', page: 1 });
+                    return;
+                }
+
+                notify('Загрузка студий...');
+
+                loadStudios(function (list) {
+                    var needle = String(query).toLowerCase();
+                    var items = [{ title: selectedTitle(!params.studio, 'Любой'), value: '' }];
+
+                    for (var i = 0; i < list.length && items.length <= 40; i++) {
+                        if (String(list[i].name).toLowerCase().indexOf(needle) === -1) continue;
+
+                        items.push({
+                            title: selectedTitle(String(params.studio || '') === String(list[i].id), list[i].name),
+                            value: String(list[i].id),
+                            studio_title: list[i].name
+                        });
+                    }
+
+                    if (items.length === 1) {
+                        notify('Студия не найдена');
+                        return;
+                    }
+
+                    Lampa.Select.show({
+                        title: 'Студия: ' + query,
+                        items: items,
+                        onSelect: function (item) {
+                            openWith({
+                                studio: item.value,
+                                studio_title: item.studio_title || '',
+                                page: 1
+                            });
+                        },
+                        onBack: function () {
+                            openFilters();
+                        }
+                    });
+                });
+            });
+        }
+
+        /**
+         * Лицензия. В API Shikimori фильтра по лицензиару нет (и на сайте его
+         * тоже нет), поэтому ищем по полю `licensors` локально по подстроке.
+         */
+        function openFilterLicenceMenu() {
+            askText('Лицензия (часть названия)', params.licence || '', function (value) {
+                openWith({ licence: value || '', page: 1 });
             });
         }
 
@@ -3580,6 +4016,8 @@
             var nextPage = append ? page + 1 : page;
             var payload = $.extend({}, params, { page: nextPage });
 
+            if (!append) refill = 0;
+
             body.find('.Shikimori-more').remove();
 
             if (!append) {
@@ -3590,7 +4028,7 @@
 
             body.append('<div class="Shikimori-loader' + (append ? ' Shikimori-loader--more' : '') + '">Загрузка...</div>');
 
-            requestAnime(payload, function (data) {
+            requestAnime(payload, function (data, rawTotal) {
                 loading = false;
 
                 /**
@@ -3606,18 +4044,36 @@
 
                 if (!append) body.empty();
 
-                if (!data.length) {
-                    ended = true;
-                    saveCatalogCache();
+                /* rawTotal — сколько пришло до локальных фильтров (серии, лицензия) */
+                var total = rawTotal === undefined ? data.length : rawTotal;
 
-                    if (!append) body.append('<div class="Shikimori-empty">Ничего не найдено</div>');
+                if (total < PAGE_LIMIT) ended = true;
+
+                if (!data.length) {
+                    /**
+                     * Страница целиком отсеялась локальными фильтрами —
+                     * подтягиваем следующую, чтобы экран не пустел.
+                     */
+                    if (!ended && refill < 3) {
+                        refill++;
+                        load(true);
+                        return;
+                    }
+
+                    body.find('.Shikimori-loader').remove();
+
+                    if (!append && !items.length) {
+                        body.append('<div class="Shikimori-empty">Ничего не найдено</div>');
+                    } else if (!ended) {
+                        addMoreButton();
+                    }
+
+                    saveCatalogCache();
 
                     return;
                 }
 
                 autoLoading = false;
-
-                if (data.length < PAGE_LIMIT) ended = true;
 
                 items = append ? items.concat(data) : data;
 
@@ -3887,6 +4343,7 @@
             episodesAired: item.episodesAired || 0,
             genres: item.genres || [],
             userRate: item.userRate || item.user_rate || null,
+            licensors: item.licensors || [],
             videos: item.videos || [],
             airedOn: {
                 year: item.airedOn && item.airedOn.year ? String(item.airedOn.year) :
